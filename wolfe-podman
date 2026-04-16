@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+image_tag="${WOLFE_IMAGE_TAG:-localhost/wolfe-podman:latest}"
+cdi_device="${WOLFE_CDI_DEVICE:-nvidia.com/gpu=all}"
+cache_volume="${WOLFE_CACHE_VOLUME:-wolfe-cache}"
+db_volume="${WOLFE_DB_VOLUME:-wolfe-db}"
+container_default_db_path="${WOLFE_DEFAULT_DB_PATH:-/data/wolfe.lance}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./wolfe-podman build
+  ./wolfe-podman download-models
+  ./wolfe-podman run [wolfe args...]
+
+Examples:
+  ./wolfe-podman build
+  ./wolfe-podman download-models
+  ./podman volume inspect wolfe-cache wolfe-db
+  ./wolfe-podman run --path /usr/share/doc --db ./index/wolfe.lance
+  ./wolfe-podman run --search "error handling in rust" --db ./index/wolfe.lance
+
+Notes:
+  - Input paths passed via --path are mounted read-only at the same absolute path in the container.
+  - The default model cache is persisted in the Podman volume named by WOLFE_CACHE_VOLUME, defaulting to wolfe-cache.
+  - The default database is persisted in the Podman volume named by WOLFE_DB_VOLUME, defaulting to wolfe-db.
+  - Passing --db /some/path still bind-mounts the parent directory of that explicit host path.
+  - GPU access uses the Nvidia CDI device name configured by WOLFE_CDI_DEVICE, defaulting to nvidia.com/gpu=all.
+EOF
+}
+
+require_tool() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    printf 'missing required command: %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+abs_path() {
+  local value="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$value"
+  else
+    readlink -m -- "$value"
+  fi
+}
+
+ensure_parent_dir() {
+  local target="$1"
+  mkdir -p "$(dirname "$target")"
+}
+
+add_mount() {
+  local mode="$1"
+  local source_path="$2"
+  local dest_path="$3"
+  mount_args+=(
+    --mount
+    "type=bind,src=${source_path},dst=${dest_path},ro=${mode}"
+  )
+}
+
+build_image() {
+  require_tool podman
+  podman build -t "$image_tag" -f "${script_dir}/Containerfile" "$script_dir"
+}
+
+require_cdi_when_needed() {
+  if [[ -e /etc/cdi/nvidia.yaml || -e /var/run/cdi/nvidia.yaml ]]; then
+    return 0
+  fi
+
+  cat >&2 <<EOF
+missing NVIDIA CDI specification for Podman.
+
+Expected one of:
+  /etc/cdi/nvidia.yaml
+  /var/run/cdi/nvidia.yaml
+
+On Fedora, install the NVIDIA Container Toolkit on the host and generate the CDI file:
+  sudo dnf install -y nvidia-container-toolkit
+  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+
+Then verify:
+  podman run --rm --device ${cdi_device} ubuntu:24.04 nvidia-smi
+EOF
+  exit 1
+}
+
+run_container() {
+  local gpu_mode="${1:-required}"
+  shift || true
+
+  require_tool podman
+
+  local -a wolfe_args=()
+  local -a mount_args=()
+  local -a volume_args=()
+  local db_seen=0
+
+  while (($#)); do
+    case "$1" in
+      -p|--path)
+        shift
+        if (($# == 0)); then
+          printf 'missing value for --path\n' >&2
+          exit 1
+        fi
+        local host_path
+        host_path="$(abs_path "$1")"
+        if [[ ! -e "$host_path" ]]; then
+          printf 'path does not exist: %s\n' "$host_path" >&2
+          exit 1
+        fi
+        add_mount true "$host_path" "$host_path"
+        wolfe_args+=("--path" "$host_path")
+        ;;
+      --db)
+        shift
+        if (($# == 0)); then
+          printf 'missing value for --db\n' >&2
+          exit 1
+        fi
+        local host_db
+        host_db="$(abs_path "$1")"
+        ensure_parent_dir "$host_db"
+        add_mount false "$(dirname "$host_db")" "$(dirname "$host_db")"
+        wolfe_args+=("--db" "$host_db")
+        db_seen=1
+        ;;
+      --ignore-file)
+        shift
+        if (($# == 0)); then
+          printf 'missing value for --ignore-file\n' >&2
+          exit 1
+        fi
+        local host_ignore_file
+        host_ignore_file="$(abs_path "$1")"
+        if [[ ! -f "$host_ignore_file" ]]; then
+          printf 'ignore file does not exist: %s\n' "$host_ignore_file" >&2
+          exit 1
+        fi
+        add_mount true "$host_ignore_file" "$host_ignore_file"
+        wolfe_args+=("--ignore-file" "$host_ignore_file")
+        ;;
+      --help|-h)
+        usage
+        return 0
+        ;;
+      *)
+        wolfe_args+=("$1")
+        ;;
+    esac
+    shift
+  done
+
+  if ((db_seen == 0)); then
+    volume_args+=(
+      --mount
+      "type=volume,src=${db_volume},dst=/data"
+    )
+    wolfe_args+=("--db" "$container_default_db_path")
+  fi
+
+  volume_args+=(
+    --mount
+    "type=volume,src=${cache_volume},dst=/cache"
+  )
+
+  local -a podman_args=(
+    run --rm -it
+    --security-opt=label=disable
+    --ipc=host
+  )
+
+  if [[ "$gpu_mode" == "required" ]]; then
+    require_cdi_when_needed
+    podman_args+=(--device "$cdi_device")
+  else
+    podman_args+=(
+      --env CUDA_VISIBLE_DEVICES=-1
+      --env NVIDIA_VISIBLE_DEVICES=void
+      --env WOLFE_DISABLE_TF_GPU=1
+    )
+  fi
+
+  podman "${podman_args[@]}" \
+    "${mount_args[@]}" \
+    "${volume_args[@]}" \
+    "$image_tag" \
+    "${wolfe_args[@]}"
+}
+
+main() {
+  local command="${1:-run}"
+  if (($# > 0)); then
+    shift
+  fi
+
+  case "$command" in
+    build)
+      build_image
+      ;;
+    download-models)
+      run_container disabled --download-models "$@"
+      ;;
+    run)
+      run_container required "$@"
+      ;;
+    help|-h|--help)
+      usage
+      ;;
+    *)
+      run_container required "$command" "$@"
+      ;;
+  esac
+}
+
+main "$@"

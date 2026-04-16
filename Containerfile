@@ -1,0 +1,87 @@
+# syntax=docker/dockerfile:1.7
+
+FROM docker.io/library/rust:1.91-bookworm AS builder
+
+WORKDIR /build/wolfe
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        clang \
+        cmake \
+        libprotobuf-dev \
+        libssl-dev \
+        protobuf-compiler \
+        pkg-config \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY wolfe/Cargo.toml wolfe/Cargo.lock ./
+COPY wolfe/src ./src
+
+RUN cargo build --release
+
+FROM docker.io/nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+ENV HOME=/home/wolfe
+ENV XDG_CACHE_HOME=/cache/xdg
+ENV HF_HOME=/cache/huggingface
+ENV HF_HUB_CACHE=/cache/huggingface/hub
+ENV TRANSFORMERS_CACHE=/cache/huggingface/transformers
+ENV TORCH_HOME=/cache/torch
+ENV TFHUB_CACHE_DIR=/cache/tfhub
+ENV PIP_CACHE_DIR=/cache/pip
+ENV VIRTUAL_ENV=/opt/wolfe/.venv
+ENV PATH=/opt/wolfe/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV PYTHONUNBUFFERED=1
+ENV HF_HUB_ENABLE_HF_TRANSFER=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        f3d \
+        ffmpeg \
+        libreoffice \
+        libegl1 \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        libopengl0 \
+        libosmesa6 \
+        libsndfile1 \
+        mupdf-tools \
+        p7zip-full \
+        python3 \
+        python3-pip \
+        python3-venv \
+        tini \
+        unrar-free \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --shell /bin/bash wolfe
+
+WORKDIR /opt/wolfe
+
+COPY requirements-wolfe.txt /tmp/requirements-wolfe.txt
+
+RUN python3 -m venv "${VIRTUAL_ENV}" \
+    && python -m pip install --upgrade pip setuptools wheel \
+    && python -m pip install \
+        --extra-index-url https://download.pytorch.org/whl/cu128 \
+        -r /tmp/requirements-wolfe.txt \
+    && rm -rf /root/.cache/pip /tmp/requirements-wolfe.txt
+
+COPY --from=builder /build/wolfe/target/release/wolfe /usr/local/bin/wolfe
+COPY wolfe/scripts /opt/wolfe/scripts
+COPY entrypoint.sh /usr/local/bin/wolfe-entrypoint
+
+RUN chmod 0755 /usr/local/bin/wolfe-entrypoint \
+    && mkdir -p /cache/huggingface /cache/torch /cache/tfhub /cache/xdg /cache/pip \
+    && chown -R wolfe:wolfe /cache /home/wolfe /opt/wolfe
+
+USER wolfe
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/wolfe-entrypoint"]
+CMD ["--help"]
