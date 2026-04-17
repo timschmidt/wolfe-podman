@@ -1,14 +1,21 @@
 # syntax=docker/dockerfile:1.7
 
+ARG WOLFE_REPO_URL=https://github.com/timschmidt/wolfe.git
+ARG WOLFE_REPO_REF=main
+
 FROM docker.io/library/rust:1.91-bookworm AS builder
 
-WORKDIR /build/wolfe
+ARG WOLFE_REPO_URL
+ARG WOLFE_REPO_REF
+
+WORKDIR /build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         clang \
         cmake \
+        git \
         libprotobuf-dev \
         libssl-dev \
         protobuf-compiler \
@@ -16,8 +23,9 @@ RUN apt-get update \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY wolfe/Cargo.toml wolfe/Cargo.lock ./
-COPY wolfe/src ./src
+RUN git clone --depth 1 --branch "${WOLFE_REPO_REF}" "${WOLFE_REPO_URL}" /build/wolfe
+
+WORKDIR /build/wolfe
 
 RUN cargo build --release
 
@@ -74,7 +82,7 @@ RUN python3 -m venv "${VIRTUAL_ENV}" \
     && rm -rf /root/.cache/pip /tmp/requirements-wolfe.txt
 
 COPY --from=builder /build/wolfe/target/release/wolfe /usr/local/bin/wolfe
-COPY wolfe/scripts /opt/wolfe/scripts
+COPY --from=builder /build/wolfe/scripts /opt/wolfe/scripts
 COPY entrypoint.sh /usr/local/bin/wolfe-entrypoint
 
 RUN chmod 0755 /usr/local/bin/wolfe-entrypoint \

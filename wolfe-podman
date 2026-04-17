@@ -3,6 +3,8 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 image_tag="${WOLFE_IMAGE_TAG:-localhost/wolfe-podman:latest}"
+repo_url="${WOLFE_REPO_URL:-https://github.com/timschmidt/wolfe.git}"
+repo_ref="${WOLFE_REPO_REF:-main}"
 cdi_device="${WOLFE_CDI_DEVICE:-nvidia.com/gpu=all}"
 cache_volume="${WOLFE_CACHE_VOLUME:-wolfe-cache}"
 db_volume="${WOLFE_DB_VOLUME:-wolfe-db}"
@@ -23,6 +25,7 @@ Examples:
   ./wolfe-podman run --search "error handling in rust" --db ./index/wolfe.lance
 
 Notes:
+  - Image builds clone Wolfe from WOLFE_REPO_URL at WOLFE_REPO_REF, defaulting to https://github.com/timschmidt/wolfe.git @ main.
   - Input paths passed via --path are mounted read-only at the same absolute path in the container.
   - The default model cache is persisted in the Podman volume named by WOLFE_CACHE_VOLUME, defaulting to wolfe-cache.
   - The default database is persisted in the Podman volume named by WOLFE_DB_VOLUME, defaulting to wolfe-db.
@@ -64,7 +67,12 @@ add_mount() {
 
 build_image() {
   require_tool podman
-  podman build -t "$image_tag" -f "${script_dir}/Containerfile" "$script_dir"
+  podman build \
+    --build-arg "WOLFE_REPO_URL=${repo_url}" \
+    --build-arg "WOLFE_REPO_REF=${repo_ref}" \
+    -t "$image_tag" \
+    -f "${script_dir}/Containerfile" \
+    "$script_dir"
 }
 
 require_cdi_when_needed() {
