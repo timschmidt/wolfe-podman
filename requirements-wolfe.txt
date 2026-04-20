@@ -3,6 +3,7 @@ datasets==4.8.4
 hf_transfer==0.1.9
 huggingface_hub==0.36.2
 numpy==2.2.6
+peft==0.18.0
 Pillow==12.1.1
 PyMuPDF==1.27.2.2
 safetensors==0.7.0
