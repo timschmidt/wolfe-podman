@@ -27,7 +27,8 @@ RUN git clone --depth 1 --branch "${WOLFE_REPO_REF}" "${WOLFE_REPO_URL}" /build/
 
 WORKDIR /build/wolfe
 
-RUN cargo build --release
+RUN cargo build --release \
+    && strip target/release/wolfe
 
 FROM docker.io/nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
 
@@ -74,20 +75,20 @@ WORKDIR /opt/wolfe
 
 COPY requirements-wolfe.txt /tmp/requirements-wolfe.txt
 
-RUN python3 -m venv "${VIRTUAL_ENV}" \
-    && python -m pip install --upgrade pip setuptools wheel \
-    && python -m pip install \
+RUN mkdir -p /cache/huggingface /cache/torch /cache/tfhub /cache/xdg /cache/pip \
+    && python3 -m venv "${VIRTUAL_ENV}" \
+    && python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && python -m pip install --no-cache-dir \
         --extra-index-url https://download.pytorch.org/whl/cu128 \
         -r /tmp/requirements-wolfe.txt \
-    && rm -rf /root/.cache/pip /tmp/requirements-wolfe.txt
+    && rm -rf /root/.cache/pip /cache/pip/* /tmp/requirements-wolfe.txt \
+    && chown -R wolfe:wolfe /cache /home/wolfe /opt/wolfe
 
 COPY --from=builder /build/wolfe/target/release/wolfe /usr/local/bin/wolfe
-COPY --from=builder /build/wolfe/scripts /opt/wolfe/scripts
+COPY --from=builder --chown=wolfe:wolfe /build/wolfe/scripts /opt/wolfe/scripts
 COPY entrypoint.sh /usr/local/bin/wolfe-entrypoint
 
-RUN chmod 0755 /usr/local/bin/wolfe-entrypoint \
-    && mkdir -p /cache/huggingface /cache/torch /cache/tfhub /cache/xdg /cache/pip \
-    && chown -R wolfe:wolfe /cache /home/wolfe /opt/wolfe
+RUN chmod 0755 /usr/local/bin/wolfe-entrypoint
 
 USER wolfe
 
