@@ -2,228 +2,231 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-image_tag="${WOLFE_IMAGE_TAG:-localhost/wolfe-podman:latest}"
 repo_url="${WOLFE_REPO_URL:-https://github.com/timschmidt/wolfe.git}"
-repo_ref="${WOLFE_REPO_REF:-main}"
+repo_ref="${WOLFE_REPO_REF:-rust}"
+cuda="${WOLFE_CUDA:-12}"
+image_tag="${WOLFE_IMAGE_TAG:-localhost/wolfe-podman:cuda${cuda}}"
 cdi_device="${WOLFE_CDI_DEVICE:-nvidia.com/gpu=all}"
-cache_volume="${WOLFE_CACHE_VOLUME:-wolfe-cache}"
-db_volume="${WOLFE_DB_VOLUME:-wolfe-db}"
-container_default_db_path="${WOLFE_DEFAULT_DB_PATH:-/data/wolfe.lance}"
+model_volume="${WOLFE_MODEL_VOLUME:-wolfe-models}"
+index_volume="${WOLFE_INDEX_VOLUME:-wolfe-index}"
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./wolfe-podman build
-  ./wolfe-podman download-models
-  ./wolfe-podman run [wolfe args...]
+  wolfe-podman build                              build the image
+  wolfe-podman download-models                    download the models (about 4 GB)
+  wolfe-podman run WOLFE-ARGS...                  run Wolfe
+  wolfe-podman mcp --allow-root DIR...            serve an AI agent on stdin and stdout
+  wolfe-podman mcp-http PORT --allow-root DIR...  serve AI agents at http://127.0.0.1:PORT/mcp
 
 Examples:
-  ./wolfe-podman build
-  ./wolfe-podman download-models
-  ./podman volume inspect wolfe-cache wolfe-db
-  ./wolfe-podman run --path /usr/share/doc --db ./index/wolfe.lance
-  ./wolfe-podman run --search "error handling in rust" --db ./index/wolfe.lance
+  wolfe-podman run --path ~/Documents
+  wolfe-podman run --search "error handling in rust"
+  wolfe-podman run --path ~/Documents --db ~/index/wolfe.lance
+  wolfe-podman mcp --allow-root ~/Documents
 
-Notes:
-  - Image builds clone Wolfe from WOLFE_REPO_URL at WOLFE_REPO_REF, defaulting to https://github.com/timschmidt/wolfe.git @ main.
-  - Input paths passed via --path are mounted read-only at the same absolute path in the container.
-  - The default model cache is persisted in the Podman volume named by WOLFE_CACHE_VOLUME, defaulting to wolfe-cache.
-  - The default database is persisted in the Podman volume named by WOLFE_DB_VOLUME, defaulting to wolfe-db.
-  - Passing --db /some/path still bind-mounts the parent directory of that explicit host path.
-  - GPU access uses the Nvidia CDI device name configured by WOLFE_CDI_DEVICE, defaulting to nvidia.com/gpu=all.
+Files are mounted read-only at the same path as on the host; an index given with --db is
+mounted writable. Without --db the index is kept in the Podman volume "wolfe-index".
+
+Environment:
+  WOLFE_CUDA          CUDA version of the image, 12 (default) or 13
+  WOLFE_GPU           auto (default), off, or on to fail without a GPU
+  WOLFE_OFFLINE       1 to run without any network; download the models first
+  WOLFE_MCP_TOKEN     token that clients of mcp-http have to send
+  WOLFE_IMAGE_TAG, WOLFE_REPO_URL, WOLFE_REPO_REF, WOLFE_CDI_DEVICE,
+  WOLFE_MODEL_VOLUME, WOLFE_INDEX_VOLUME
 EOF
 }
 
-require_tool() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    printf 'missing required command: %s\n' "$1" >&2
-    exit 1
-  fi
-}
-
-abs_path() {
-  local value="$1"
-  if command -v realpath >/dev/null 2>&1; then
-    realpath -m -- "$value"
-  else
-    readlink -m -- "$value"
-  fi
-}
-
-ensure_parent_dir() {
-  local target="$1"
-  mkdir -p "$(dirname "$target")"
-}
-
-add_mount() {
-  local mode="$1"
-  local source_path="$2"
-  local dest_path="$3"
-  mount_args+=(
-    --mount
-    "type=bind,src=${source_path},dst=${dest_path},ro=${mode}"
-  )
-}
-
-build_image() {
-  require_tool podman
-  podman build \
-    --build-arg "WOLFE_REPO_URL=${repo_url}" \
-    --build-arg "WOLFE_REPO_REF=${repo_ref}" \
-    -t "$image_tag" \
-    -f "${script_dir}/Containerfile" \
-    "$script_dir"
-}
-
-require_cdi_when_needed() {
-  if [[ -e /etc/cdi/nvidia.yaml || -e /var/run/cdi/nvidia.yaml ]]; then
-    return 0
-  fi
-
-  cat >&2 <<EOF
-missing NVIDIA CDI specification for Podman.
-
-Expected one of:
-  /etc/cdi/nvidia.yaml
-  /var/run/cdi/nvidia.yaml
-
-On Fedora, install the NVIDIA Container Toolkit on the host and generate the CDI file:
-  sudo dnf install -y nvidia-container-toolkit
-  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-
-Then verify:
-  podman run --rm --device ${cdi_device} ubuntu:24.04 nvidia-smi
-EOF
+die() {
+  printf 'wolfe-podman: %s\n' "$*" >&2
   exit 1
 }
 
-run_container() {
-  local gpu_mode="${1:-required}"
-  shift || true
+case "$cuda" in
+  12 | 13) ;;
+  *) die "WOLFE_CUDA must be 12 or 13, not '$cuda'" ;;
+esac
+command -v podman >/dev/null 2>&1 || die 'podman is not installed'
 
-  require_tool podman
+build_image() {
+  # Building a commit instead of a branch name makes the layer cache notice new commits.
+  local commit
+  if [[ "$repo_ref" =~ ^[0-9a-f]{40}$ ]]; then
+    commit="$repo_ref"
+  else
+    commit="$(git ls-remote --exit-code "$repo_url" "refs/heads/$repo_ref" "refs/tags/$repo_ref" | awk 'NR==1{print $1}')" \
+      || die "cannot find '$repo_ref' in $repo_url"
+  fi
+  printf 'building Wolfe %s with CUDA %s\n' "$commit" "$cuda" >&2
+  podman build \
+    --build-arg "WOLFE_REPO_URL=$repo_url" \
+    --build-arg "WOLFE_COMMIT=$commit" \
+    --build-arg "CUDA_MAJOR=$cuda" \
+    -t "$image_tag" \
+    -f "$script_dir/Containerfile" \
+    "$script_dir"
+}
 
-  local -a wolfe_args=()
-  local -a mount_args=()
-  local -a volume_args=()
-  local db_seen=0
+# Mounts by path, so that nothing is mounted twice.
+declare -A mounts=()
 
-  while (($#)); do
-    case "$1" in
-      -p|--path)
-        shift
-        if (($# == 0)); then
-          printf 'missing value for --path\n' >&2
-          exit 1
-        fi
-        local host_path
-        host_path="$(abs_path "$1")"
-        if [[ ! -e "$host_path" ]]; then
-          printf 'path does not exist: %s\n' "$host_path" >&2
-          exit 1
-        fi
-        add_mount true "$host_path" "$host_path"
-        wolfe_args+=("--path" "$host_path")
-        ;;
-      --db)
-        shift
-        if (($# == 0)); then
-          printf 'missing value for --db\n' >&2
-          exit 1
-        fi
-        local host_db
-        host_db="$(abs_path "$1")"
-        ensure_parent_dir "$host_db"
-        add_mount false "$(dirname "$host_db")" "$(dirname "$host_db")"
-        wolfe_args+=("--db" "$host_db")
-        db_seen=1
-        ;;
-      --ignore-file)
-        shift
-        if (($# == 0)); then
-          printf 'missing value for --ignore-file\n' >&2
-          exit 1
-        fi
-        local host_ignore_file
-        host_ignore_file="$(abs_path "$1")"
-        if [[ ! -f "$host_ignore_file" ]]; then
-          printf 'ignore file does not exist: %s\n' "$host_ignore_file" >&2
-          exit 1
-        fi
-        add_mount true "$host_ignore_file" "$host_ignore_file"
-        wolfe_args+=("--ignore-file" "$host_ignore_file")
-        ;;
-      --help|-h)
-        usage
-        return 0
-        ;;
-      *)
-        wolfe_args+=("$1")
-        ;;
-    esac
+mount_path() { # MODE PATH
+  case "$2" in
+    *:*) die "cannot mount a path containing a colon: $2" ;;
+  esac
+  # Writable wins if the same path is needed both ways.
+  [[ "${mounts[$2]:-}" == rw ]] || mounts["$2"]="$1"
+}
+
+existing_path() {
+  local path
+  path="$(realpath -m -- "$1")"
+  [[ -e "$path" ]] || die "no such file or directory: $path"
+  printf '%s' "$path"
+}
+
+run_wolfe() { # PODMAN-ARGS... -- WOLFE-ARGS...
+  local -a podman_args=(run --rm --userns=keep-id:uid=1001,gid=1001 --security-opt=label=disable)
+  while [[ "$1" != -- ]]; do
+    podman_args+=("$1")
     shift
   done
+  shift
 
-  if ((db_seen == 0)); then
-    volume_args+=(
-      --mount
-      "type=volume,src=${db_volume},dst=/data"
-    )
-    wolfe_args+=("--db" "$container_default_db_path")
-  fi
-
-  volume_args+=(
-    --mount
-    "type=volume,src=${cache_volume},dst=/cache"
-  )
-
-  local -a podman_args=(
-    run --rm -it
-    --security-opt=label=disable
-    --ipc=host
-  )
-
-  if [[ "$gpu_mode" == "required" ]]; then
-    require_cdi_when_needed
-    podman_args+=(--device "$cdi_device")
-  else
-    podman_args+=(
-      --env CUDA_VISIBLE_DEVICES=-1
-      --env NVIDIA_VISIBLE_DEVICES=void
-      --env WOLFE_DISABLE_TF_GPU=1
-    )
-  fi
-
-  podman "${podman_args[@]}" \
-    "${mount_args[@]}" \
-    "${volume_args[@]}" \
-    "$image_tag" \
-    "${wolfe_args[@]}"
-}
-
-main() {
-  local command="${1:-run}"
-  if (($# > 0)); then
+  local -a wolfe_args=()
+  local db='' writes=0 option value attached
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      -p | -p?* | --path | --path=* | --file | --file=* | --mcp | --mcp-http | --mcp-http=* | --remove | --remove=*) writes=1 ;;
+    esac
+  done
+  while (($#)); do
+    option="$1"
     shift
-  fi
+    attached=0
+    case "$option" in
+      --*=*)
+        value="${option#*=}"
+        option="${option%%=*}"
+        attached=1
+        ;;
+      -p?*)
+        value="${option#-p}"
+        value="${value#=}"
+        option=-p
+        attached=1
+        ;;
+    esac
+    case "$option" in
+      -p | --path | --file | --search-file | --ignore-file | --allow-root | --db | --under | --remove | --ignore | --search)
+        if ((!attached)); then
+          (($#)) || die "missing value for $option"
+          value="$1"
+          shift
+        fi
+        ;;
+      *)
+        if ((attached)); then wolfe_args+=("$option=$value"); else wolfe_args+=("$option"); fi
+        continue
+        ;;
+    esac
+    case "$option" in
+      -p | --path | --file | --search-file | --ignore-file | --allow-root)
+        value="$(existing_path "$value")"
+        mount_path ro "$value"
+        ;;
+      --db)
+        db="$(realpath -m -- "$value")"
+        continue
+        ;;
+      --under | --remove)
+        value="$(realpath -m -- "$value")"
+        ;;
+      --ignore)
+        # Entries with a slash other than at the end are paths relative to the current directory.
+        if [[ "${value%/}" == */* ]]; then value="$(realpath -m -- "$value")"; fi
+        ;;
+    esac
+    wolfe_args+=("$option=$value")
+  done
+  # clap takes -p=VALUE as well, but be explicit.
+  wolfe_args=("${wolfe_args[@]/#-p=/--path=}")
 
-  case "$command" in
-    build)
-      build_image
+  if [[ -n "$db" ]]; then
+    if ((writes)); then
+      mkdir -p -- "$db"
+    elif [[ ! -e "$db" ]]; then
+      die "there is no index at $db"
+    fi
+    mount_path rw "$db"
+    wolfe_args+=("--db=$db")
+  else
+    podman_args+=(--volume "$index_volume:/data")
+    wolfe_args+=(--db=/data/wolfe.lance)
+  fi
+  podman_args+=(--volume "$model_volume:/models")
+
+  # Parents first, so that a nested mount is not hidden.
+  local path
+  while IFS= read -r -d '' path; do
+    podman_args+=(--volume "$path:$path:${mounts[$path]}")
+  done < <(((${#mounts[@]})) && printf '%s\0' "${!mounts[@]}" | sort -z)
+
+  case "${WOLFE_GPU:-auto}" in
+    off) ;;
+    auto | on)
+      if compgen -G '/etc/cdi/nvidia*' >/dev/null || compgen -G '/var/run/cdi/nvidia*' >/dev/null; then
+        podman_args+=(--device "$cdi_device")
+      elif [[ "${WOLFE_GPU:-auto}" == on ]]; then
+        die 'no NVIDIA CDI specification found; see "GPU access" in README.md'
+      else
+        printf 'wolfe-podman: no NVIDIA CDI specification found, running on the CPU\n' >&2
+      fi
       ;;
-    download-models)
-      run_container disabled --download-models "$@"
-      ;;
-    run)
-      run_container required "$@"
-      ;;
-    help|-h|--help)
-      usage
-      ;;
-    *)
-      run_container required "$command" "$@"
-      ;;
+    *) die 'WOLFE_GPU must be auto, on or off' ;;
   esac
+  [[ "${WOLFE_OFFLINE:-0}" != 1 ]] || podman_args+=(--network=none)
+
+  if [[ "$image_tag" == localhost/* ]] && ! podman image exists "$image_tag"; then
+    die "the image $image_tag has not been built yet; run: WOLFE_CUDA=$cuda $0 build"
+  fi
+  exec podman "${podman_args[@]}" "$image_tag" "${wolfe_args[@]}"
 }
 
-main "$@"
+require_root() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in --allow-root | --allow-root=*) return ;; esac
+  done
+  die 'name the directories agents may read with --allow-root DIR'
+}
+
+command="${1:-help}"
+(($# == 0)) || shift
+case "$command" in
+  build) build_image ;;
+  download-models) WOLFE_GPU=off WOLFE_OFFLINE=0 run_wolfe -- --download-models "$@" ;;
+  run)
+    (($#)) || set -- --help
+    # A terminal merges stdout and stderr, so only use one if there is one.
+    if [[ -t 0 && -t 1 && -t 2 ]]; then run_wolfe -it -- "$@"; else run_wolfe -i -- "$@"; fi
+    ;;
+  mcp)
+    require_root "$@"
+    run_wolfe -i -- --mcp "$@"
+    ;;
+  mcp-http)
+    port="${1:-}"
+    [[ "$port" =~ ^[0-9]+$ ]] || die 'usage: wolfe-podman mcp-http PORT --allow-root DIR...'
+    shift
+    require_root "$@"
+    [[ -n "${WOLFE_MCP_TOKEN:-}" ]] || die 'set WOLFE_MCP_TOKEN to a secret of your choice, such as the output of: openssl rand -hex 32'
+    # Named without its value, which would be visible in the process list.
+    export WOLFE_MCP_TOKEN
+    run_wolfe --env WOLFE_MCP_TOKEN --publish "127.0.0.1:$port:8000" -- --mcp-http 0.0.0.0:8000 "$@"
+    ;;
+  help | -h | --help) usage ;;
+  *) die "unknown command '$command'; try: wolfe-podman help" ;;
+esac

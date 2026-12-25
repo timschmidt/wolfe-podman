@@ -1,101 +1,99 @@
 # wolfe-podman
 
-This directory adds a Podman-based container for the `wolfe` CLI built from `https://github.com/timschmidt/wolfe`.
+[Wolfe](https://github.com/timschmidt/wolfe), multimodal semantic file search, in a Podman container with everything it
+can use: LibreOffice, ffmpeg, libheif, F3D, archive tools and the CUDA libraries.
 
-The builder stage uses Rust 1.91 because the current `timschmidt/wolfe` dependency stack requires at least that compiler version.
-
-## Host prerequisites
-
-1. Install Podman.
-2. Install the Nvidia Container Toolkit on the host. On Fedora, NVIDIA's current docs use `dnf`:
+## Quick start
 
 ```bash
-curl -s -L https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo | \
-  sudo tee /etc/yum.repos.d/nvidia-container-toolkit.repo
-sudo dnf install -y nvidia-container-toolkit
+./wolfe-podman build
+./wolfe-podman download-models                          # about 4 GB, once
+./wolfe-podman run --path ~/Documents
+./wolfe-podman run --search "error handling in rust"
 ```
 
-3. Generate the Nvidia CDI spec once on the host:
+`run` takes [the same options as Wolfe](https://github.com/timschmidt/wolfe#options). Files are mounted read-only at the
+same path as on the host, so results show real paths.
+
+The index is kept in a Podman volume. To keep it in a directory of yours instead, always pass `--db`:
+
+```bash
+./wolfe-podman run --path ~/Documents --db ~/index/wolfe.lance
+./wolfe-podman run --search "error handling in rust" --db ~/index/wolfe.lance
+```
+
+## For AI agents (MCP)
+
+`wolfe-podman mcp` serves an agent on stdin and stdout. Agents can only read the directories named with
+`--allow-root`; nothing else of yours is visible in the container. For Claude Code:
+
+```bash
+claude mcp add wolfe -- /path/to/wolfe-podman mcp --allow-root ~/Documents
+```
+
+For clients with a configuration file:
+
+```json
+{
+  "mcpServers": {
+    "wolfe": {
+      "command": "/path/to/wolfe-podman",
+      "args": ["mcp", "--allow-root", "/home/me/Documents"]
+    }
+  }
+}
+```
+
+To serve several agents from one container, use HTTP. It listens on 127.0.0.1 only:
+
+```bash
+export WOLFE_MCP_TOKEN=$(openssl rand -hex 32)
+./wolfe-podman mcp-http 8000 --allow-root ~/Documents
+claude mcp add --transport http wolfe http://127.0.0.1:8000/mcp --header "Authorization: Bearer $WOLFE_MCP_TOKEN"
+```
+
+## CUDA 12 and CUDA 13
+
+The image contains the CUDA 12 libraries by default, which work with the widest range of drivers. To use CUDA 13, which
+needs driver 580 or newer, set `WOLFE_CUDA=13` for every command. The two images can exist side by side:
+
+```bash
+WOLFE_CUDA=13 ./wolfe-podman build
+WOLFE_CUDA=13 ./wolfe-podman run --path ~/Documents
+```
+
+## GPU access
+
+Without a GPU, Wolfe runs on the CPU. To use an NVIDIA GPU, install the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+Recent versions describe the GPU to Podman by themselves; with older ones, run this once, and again after every driver
+update:
 
 ```bash
 sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 ```
 
-4. Confirm Podman can see the GPU device name:
+## Settings
 
-```bash
-podman run --rm --device nvidia.com/gpu=all ubuntu:24.04 nvidia-smi
-```
-
-If you prefer, you can install `nvidia-container-toolkit-base` instead when you only need CDI generation support.
-
-## Build
-
-```bash
-./wolfe-podman build
-```
-
-The build clones Wolfe from `https://github.com/timschmidt/wolfe.git` at the `main` branch by default. Override that with `WOLFE_REPO_URL` and `WOLFE_REPO_REF` if you want to test a fork, tag, or commit-ish that Git can resolve with `--branch`.
-
-## Pre-download model caches
-
-This uses network access inside the container and stores the resulting Hugging Face, Torch, TensorFlow Hub, and related caches in the Podman volume `wolfe-cache` by default.
-
-GPU access is not required for this step.
-
-```bash
-./wolfe-podman download-models
-```
-
-## Run
-
-Ingest a host path read-only:
-
-```bash
-./wolfe-podman run --path /usr/share/doc
-```
-
-Use an explicit writable index location:
-
-```bash
-./wolfe-podman run --path /usr/share/doc --db ./index/wolfe.lance
-```
-
-Use the default persisted index volume instead of a host path:
-
-```bash
-./wolfe-podman run --path /usr/share/doc
-```
-
-Search an existing index:
-
-```bash
-./wolfe-podman run --search "error handling in rust" --db ./index/wolfe.lance
-```
-
-Force CUDA explicitly:
-
-```bash
-./wolfe-podman run --path /usr/share/doc --device cuda
-```
-
-## What the wrapper does
-
-- Builds the runtime from `Containerfile`.
-- Clones Wolfe from `https://github.com/timschmidt/wolfe.git` during the image build instead of using a local checkout.
-- Mounts `--path` inputs read-only at the same absolute path inside the container.
-- Uses the Podman named volume `wolfe-cache` for `/cache` by default so models are downloaded once and reused across runs.
-- Uses the Podman named volume `wolfe-db` for `/data` by default and stores the default Lance index at `/data/wolfe.lance`.
-- If `--db` is passed explicitly, mounts that host path's parent directory read-write so the Lance database persists at the requested host location.
-- Passes `--device nvidia.com/gpu=all` to Podman so CUDA is exposed through the Nvidia Container Toolkit CDI device.
-- Leaves Podman CPU limits unset and exports thread-count environment variables from the detected container CPU count so Wolfe can use all available cores.
-- Installs Python dependencies into an internal virtualenv instead of modifying distro-managed Python packages in the runtime image.
+| Variable | Default | |
+|---|---|---|
+| `WOLFE_CUDA` | `12` | CUDA version of the image, `12` or `13` |
+| `WOLFE_GPU` | `auto` | `off` for the CPU, `on` to fail without a GPU |
+| `WOLFE_OFFLINE` | `0` | `1` to run without any network, once the models are downloaded |
+| `WOLFE_MCP_TOKEN` | | Token for `mcp-http` |
+| `WOLFE_IMAGE_TAG` | `localhost/wolfe-podman:cuda12` | Image to build and run |
+| `WOLFE_REPO_URL`, `WOLFE_REPO_REF` | this project, `rust` | What to build: a branch, tag or full commit id |
+| `WOLFE_CDI_DEVICE` | `nvidia.com/gpu=all` | GPU to use |
+| `WOLFE_MODEL_VOLUME`, `WOLFE_INDEX_VOLUME` | `wolfe-models`, `wolfe-index` | Podman volumes |
 
 ## Notes
 
-- Network access is left enabled, which is Podman's default, so model downloads work.
-- Image builds also need network access so the builder stage can clone the Wolfe repository from GitHub.
-- The wrapper uses `--security-opt=label=disable` to avoid SELinux relabel conflicts on arbitrary host paths and GPU device injection.
-- If you need extra host files such as an ignore file, pass them with Wolfe's normal CLI flags and the wrapper will mount those paths read-only as well.
-- Override the default volume names with `WOLFE_CACHE_VOLUME` and `WOLFE_DB_VOLUME` if you want separate persistent stores for different users or datasets.
-- Override `WOLFE_REPO_URL` and `WOLFE_REPO_REF` if you want the image to build from a different Wolfe remote or ref.
+- The container runs as you, so indexes and files belong to you, and it can read what you can read.
+- SELinux separation is turned off for the container (`--security-opt=label=disable`): the alternative is relabelling
+  your files.
+- The first speech recognition on your GPU tunes it in the background for some minutes, while the CPU does the work. The
+  result is kept in the model volume. It is saved when tuning finishes, so a short run does not get there; `--watch` or an
+  MCP server does.
+- `build` looks up the newest commit of the branch, so building again is enough to update.
+- Earlier versions used the volumes `wolfe-cache` and `wolfe-db`. Their contents are of no use to this version. Look at
+  what they hold, then remove them with `podman volume rm wolfe-cache wolfe-db`.
