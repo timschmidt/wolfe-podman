@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_url="${WOLFE_REPO_URL:-https://github.com/timschmidt/wolfe.git}"
-repo_ref="${WOLFE_REPO_REF:-rust}"
+repo_ref="${WOLFE_REPO_REF:-main}"
 cuda="${WOLFE_CUDA:-12}"
 image_tag="${WOLFE_IMAGE_TAG:-localhost/wolfe-podman:cuda${cuda}}"
 cdi_device="${WOLFE_CDI_DEVICE:-nvidia.com/gpu=all}"

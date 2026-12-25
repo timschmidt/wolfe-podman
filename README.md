@@ -82,7 +82,7 @@ sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 | `WOLFE_OFFLINE` | `0` | `1` to run without any network, once the models are downloaded |
 | `WOLFE_MCP_TOKEN` | | Token for `mcp-http` |
 | `WOLFE_IMAGE_TAG` | `localhost/wolfe-podman:cuda12` | Image to build and run |
-| `WOLFE_REPO_URL`, `WOLFE_REPO_REF` | this project, `rust` | What to build: a branch, tag or full commit id |
+| `WOLFE_REPO_URL`, `WOLFE_REPO_REF` | this project, `main` | What to build: a branch, tag or full commit id |
 | `WOLFE_CDI_DEVICE` | `nvidia.com/gpu=all` | GPU to use |
 | `WOLFE_MODEL_VOLUME`, `WOLFE_INDEX_VOLUME` | `wolfe-models`, `wolfe-index` | Podman volumes |
 
