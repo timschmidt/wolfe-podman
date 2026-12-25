@@ -91,9 +91,8 @@ sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 - The container runs as you, so indexes and files belong to you, and it can read what you can read.
 - SELinux separation is turned off for the container (`--security-opt=label=disable`): the alternative is relabelling
   your files.
-- The first speech recognition on your GPU tunes it in the background for some minutes, while the CPU does the work. The
-  result is kept in the model volume. It is saved when tuning finishes, so a short run does not get there; `--watch` or an
-  MCP server does.
+- Speech recognition starts on the CPU and tunes your GPU in the background, which takes some minutes once. The GPU takes
+  over when that has finished; a short run ends before. The result is kept in the model volume.
 - `build` looks up the newest commit of the branch, so building again is enough to update.
 - Earlier versions used the volumes `wolfe-cache` and `wolfe-db`. Their contents are of no use to this version. Look at
   what they hold, then remove them with `podman volume rm wolfe-cache wolfe-db`.
